@@ -204,6 +204,40 @@ func _initialize() -> void:
 				return true}
 	check(guarded.execute(command("signature"), guard_store).ok and counts == [1, 6, 1, 1], "fully bound guard is a valid zero-argument callback")
 	check(guarded.execute(command("signature"), guard_store).code == "ALREADY_APPLIED" and counts == [1, 6, 1, 1], "bound guard approval remains replay safe")
+	# A malformed install/discard must not cross the durable boundary.
+	var lifecycle_before: Dictionary = guarded.get_snapshot()
+	var lifecycle_primary := FileAccess.get_file_as_bytes(guard_store.path)
+	var lifecycle_backup := FileAccess.get_file_as_bytes(guard_store.path + ".bak")
+	counts.fill(0)
+	for bad_install in [true, null, Callable(), wrong_arity]:
+		guarded.runtime_preparer = func(_candidate, _reason):
+			return {"ok": true, "install": bad_install,
+				"discard": func(): counts[1] += 1}
+		check(guarded.execute(command("bad-install"), guard_store).code == "UNAVAILABLE", "malformed install rejected before write")
+		check(guarded.load_checkpoint(guard_store, true).code == "UNAVAILABLE", "malformed install rejected before backup restore")
+	check(counts == [0, 8, 0, 0] and guarded.get_snapshot() == lifecycle_before, "malformed install never invoked and valid discard runs once per rejection")
+	for bad_discard in [false, null, Callable(), wrong_arity]:
+		guarded.runtime_preparer = func(_candidate, _reason):
+			return {"ok": true, "discard": bad_discard,
+				"install": func():
+					counts[2] += 1
+					return true}
+		check(guarded.execute(command("bad-discard"), guard_store).code == "UNAVAILABLE", "malformed discard rejects command")
+		check(guarded.load_checkpoint(guard_store, true).code == "UNAVAILABLE", "malformed discard rejects backup restore")
+	check(counts == [0, 8, 0, 0] and guarded.get_snapshot() == lifecycle_before and not guarded.is_busy() and not guarded.pauses.is_paused(), "invalid cleanup is not invoked and rejection releases barriers")
+	check(FileAccess.get_file_as_bytes(guard_store.path) == lifecycle_primary and FileAccess.get_file_as_bytes(guard_store.path + ".bak") == lifecycle_backup and not FileAccess.file_exists(guard_store.path + ".rejected"), "all malformed lifecycle tickets preserve both files without archive")
+	# A valid callable that returns a non-bool has already crossed the
+	# durable boundary: recovery, never a false promise of rollback.
+	guarded.runtime_preparer = func(_candidate, _reason):
+		return {"ok": true, "install": func(): return "true"}
+	check(guarded.execute(command("truthy-install"), guard_store).code == "UNAVAILABLE" and guarded.requires_recovery() and guarded.pauses.is_paused(), "non-bool install result requires recovery")
+	check(FileAccess.get_file_as_bytes(guard_store.path) != lifecycle_primary and counts[3] == 0, "install failure preserves durable commit without emitting success")
+	guarded.runtime_preparer = func(_candidate, _reason):
+		return {"ok": true, "install": func(): return true}
+	check(guarded.load_checkpoint(guard_store).ok and not guarded.requires_recovery(), "explicit reload recovers lifecycle failure")
+	check(guarded.get_snapshot().counter == lifecycle_before.counter + 1 and guarded.execute(command("truthy-install"), guard_store).code == "ALREADY_APPLIED", "recovered lifecycle receipt prevents duplicate effect")
+	guarded.runtime_preparer = func(_candidate, _reason): return {"ok": true}
+	check(guarded.execute(command("no-op-ticket"), guard_store).ok, "legacy no-op runtime ticket remains valid")
 	guarded.runtime_preparer = Callable()
 	for suffix in ["", ".tmp", ".bak", ".bak.tmp", ".rejected"]:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(guard_store.path + suffix))
