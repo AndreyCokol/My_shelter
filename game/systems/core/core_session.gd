@@ -69,6 +69,30 @@ static func validate(state: Dictionary) -> bool:
 			return false
 	return true
 
+# Mount an already-authoritative snapshot without writing a checkpoint or
+# publishing domain events. Initial mount and remount share the same trusted
+# runtime veto and busy barrier as transactional load/execute.
+func mount_current_runtime() -> bool:
+	if _busy or _recovery_token != 0:
+		return false
+	_busy = true
+	var ticket := _prepare_runtime(_state, "load")
+	if not ticket.get("ok", false):
+		_busy = false
+		return false
+	if not _valid_runtime_callbacks(ticket) or not ticket.has("install") or not _runtime_precommit_ok(ticket):
+		_discard_runtime(ticket)
+		_busy = false
+		return false
+	# Installation can affect scene ownership; if it fails, require explicit
+	# recovery instead of letting commands operate on a partially mounted world.
+	if not _install_runtime(ticket):
+		_ensure_recovery()
+		_busy = false
+		return false
+	_busy = false
+	return true
+
 func load_checkpoint(store, use_backup: bool = false) -> Dictionary:
 	if _busy:
 		return _result(false, "UNAVAILABLE", "")
@@ -81,6 +105,11 @@ func load_checkpoint(store, use_backup: bool = false) -> Dictionary:
 		return _result(false, "INVALID_STATE", "")
 	var ticket := _prepare_runtime(loaded.state, "load")
 	if not ticket.get("ok", false):
+		pauses.release_pause(token)
+		_busy = false
+		return _result(false, "UNAVAILABLE", "")
+	if not _valid_runtime_callbacks(ticket) or not _runtime_precommit_ok(ticket):
+		_discard_runtime(ticket)
 		pauses.release_pause(token)
 		_busy = false
 		return _result(false, "UNAVAILABLE", "")
@@ -165,6 +194,12 @@ func execute(request: Dictionary, store) -> Dictionary:
 	if not ticket.get("ok", false):
 		_busy = false
 		return _result(false, "UNAVAILABLE", action_id)
+	# The trusted runtime adapter may veto just before the durable write.
+	# This hook is synchronous: no await, mutation, or player-supplied callable.
+	if not _valid_runtime_callbacks(ticket) or not _runtime_precommit_ok(ticket):
+		_discard_runtime(ticket)
+		_busy = false
+		return _result(false, "UNAVAILABLE", action_id)
 	var written: Dictionary = store.write_checkpoint(tentative, _state_validator)
 	if not written.get("committed", false):
 		_discard_runtime(ticket)
@@ -236,14 +271,44 @@ func _prepare_runtime(candidate: Dictionary, reason: String) -> Dictionary:
 		return {"ok": false}
 	return {"ok": true}
 
+# Existing runtime tickets without a veto remain compatible. A present but
+# invalid callable or non-boolean answer is a rejection, not implicit success.
+static func _runtime_precommit_ok(ticket: Dictionary) -> bool:
+	if not ticket.has("precommit_check"):
+		return true
+	var guard = ticket["precommit_check"]
+	if not guard is Callable or not guard.is_valid():
+		return false
+	# Contract: zero unbound arguments; never invoke a wrong-signature guard.
+	if guard.get_argument_count() != 0:
+		return false
+	var decision = guard.call()
+	return decision is bool and decision == true
+
+# Malformed trusted lifecycle callbacks must not reach the durable boundary.
+# No-op tickets may omit install/discard; explicitly present callbacks must
+# be callable with zero unbound arguments.
+static func _valid_runtime_callbacks(ticket: Dictionary) -> bool:
+	for key in ["install", "discard"]:
+		if ticket.has(key):
+			var callback = ticket[key]
+			if not callback is Callable or not callback.is_valid() or callback.get_argument_count() != 0:
+				return false
+	return true
+
 static func _discard_runtime(ticket: Dictionary) -> void:
-	var discard: Callable = ticket.get("discard", Callable())
-	if discard.is_valid():
+	var discard = ticket.get("discard", Callable())
+	if discard is Callable and discard.is_valid() and discard.get_argument_count() == 0:
 		discard.call()
 
 static func _install_runtime(ticket: Dictionary) -> bool:
-	var install: Callable = ticket.get("install", Callable())
-	return bool(install.call()) if install.is_valid() else true
+	if not ticket.has("install"):
+		return true
+	var install = ticket["install"]
+	if not install is Callable or not install.is_valid() or install.get_argument_count() != 0:
+		return false
+	var decision = install.call()
+	return decision is bool and decision == true
 
 func _ensure_recovery() -> void:
 	if _recovery_token == 0:
