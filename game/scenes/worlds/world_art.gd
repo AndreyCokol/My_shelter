@@ -132,13 +132,8 @@ static func plan_ground(canvas: CanvasItem, plan: Dictionary) -> void:
 
 static func plan_details(canvas: CanvasItem, plan: Dictionary) -> void:
 	for item in plan.furniture:
-		var rect: Rect2 = item.rect
-		canvas.draw_rect(rect, Color("1f252a"))
-		if item.kind in ["bedroom", "ward", "recovery"]:
-			canvas.draw_rect(rect.grow(-2), Color("696870"))
-			canvas.draw_rect(Rect2(rect.position + Vector2(4, 4), Vector2(rect.size.x - 8, 8)), Color("afb3b1"))
-		else:
-			tile(canvas, "wood" if plan.kind == "house" else "concrete", rect.grow(-2), DIM)
+		for layer in furniture_layers(str(item.kind), item.rect, plan.kind == "hospital"):
+			canvas.draw_rect(layer.rect, layer.color)
 	for door in plan.doors:
 		var point: Vector2 = door.position
 		var size := Vector2(door.width, 10) if door.horizontal else Vector2(10, door.width)
@@ -152,6 +147,58 @@ static func plan_details(canvas: CanvasItem, plan: Dictionary) -> void:
 		var rect: Rect2 = room.rect
 		var label: String = Plans.LABELS[room.kind]
 		canvas.draw_string(ThemeDB.fallback_font, rect.position + Vector2(9, 15), label, HORIZONTAL_ALIGNMENT_LEFT, rect.size.x - 14, 10, Color("d9d7c5"))
+
+# S6: top-down furniture paint layers; normalized geometry prevents
+# decorative pixels from escaping the existing physical footprint.
+static func furniture_layers(kind: String, rect: Rect2, medical: bool) -> Array[Dictionary]:
+	var layers: Array[Dictionary] = []
+	if not rect.position.is_finite() or not rect.size.is_finite() or not rect.end.is_finite() or rect.size.x <= 0.0 or rect.size.y <= 0.0:
+		return layers
+	_prop_layer(layers, rect, Rect2(0, 0, 1, 1), Color("151d21"))
+	if rect.size.x < 4.0 or rect.size.y < 4.0:
+		return layers
+	var body := Color("56636b") if medical else Color("765a43")
+	var highlight := Color("a4afb0") if medical else Color("aa8359")
+	_prop_layer(layers, rect, Rect2(0.08, 0.08, 0.84, 0.84), body)
+	_prop_layer(layers, rect, Rect2(0.12, 0.12, 0.76, 0.08), highlight)
+	match kind:
+		"ward", "recovery", "bedroom":
+			_prop_layer(layers, rect, Rect2(0.18, 0.22, 0.64, 0.65), Color("9caaa8") if medical else Color("ad9380"))
+			_prop_layer(layers, rect, Rect2(0.25, 0.26, 0.50, 0.18), Color("e4dfce"))
+			_prop_layer(layers, rect, Rect2(0.22, 0.48, 0.56, 0.34), Color("657e84") if medical else Color("805b58"))
+			_prop_layer(layers, rect, Rect2(0.22, 0.48, 0.56, 0.06), Color("91a5a2") if medical else Color("b18c7d"))
+		"bath":
+			_prop_layer(layers, rect, Rect2(0.18, 0.22, 0.64, 0.60), Color("c2d0ca"))
+			_prop_layer(layers, rect, Rect2(0.26, 0.32, 0.48, 0.40), Color("364e56"))
+			_prop_layer(layers, rect, Rect2(0.69, 0.24, 0.10, 0.13), Color("e5e1d1"))
+		"storage":
+			for index in range(3):
+				var x := 0.18 + float(index) * 0.22
+				_prop_layer(layers, rect, Rect2(x, 0.28, 0.15, 0.40), Color("8c7b67") if medical else Color("ad8250"))
+				_prop_layer(layers, rect, Rect2(x + 0.02, 0.34, 0.06, 0.13), Color("b5c8bb") if medical else Color("ddbc83"))
+			_prop_layer(layers, rect, Rect2(0.12, 0.76, 0.76, 0.08), highlight)
+		"reception", "office":
+			_prop_layer(layers, rect, Rect2(0.20, 0.25, 0.40, 0.42), Color("172a30"))
+			_prop_layer(layers, rect, Rect2(0.25, 0.30, 0.30, 0.25), Color("5a9b9d"))
+			_prop_layer(layers, rect, Rect2(0.65, 0.38, 0.16, 0.35), Color("dfdbbc"))
+		"lab", "surgery", "triage", "prep":
+			_prop_layer(layers, rect, Rect2(0.18, 0.26, 0.64, 0.50), Color("859c9d"))
+			_prop_layer(layers, rect, Rect2(0.25, 0.33, 0.30, 0.30), Color("c3d8d2"))
+			_prop_layer(layers, rect, Rect2(0.64, 0.32, 0.13, 0.30), Color("4c8994"))
+		"living", "studio":
+			_prop_layer(layers, rect, Rect2(0.18, 0.25, 0.64, 0.55), Color("98725f"))
+			_prop_layer(layers, rect, Rect2(0.22, 0.30, 0.56, 0.18), Color("ad8c71"))
+			_prop_layer(layers, rect, Rect2(0.22, 0.62, 0.56, 0.11), Color("58423d"))
+		_:
+			_prop_layer(layers, rect, Rect2(0.18, 0.25, 0.64, 0.55), Color("829498") if medical else Color("ba9069"))
+	return layers
+
+
+static func _prop_layer(layers: Array[Dictionary], footprint: Rect2, relative: Rect2, tint: Color) -> void:
+	var shape := Rect2(footprint.position + relative.position * footprint.size, relative.size * footprint.size).intersection(footprint)
+	if shape.has_area():
+		layers.append({"rect": shape, "color": tint})
+
 
 static func room_ground(canvas: CanvasItem, kind: String, rooms: Array, variant: int) -> void:
 	var materials: Array = []

@@ -48,6 +48,8 @@ func run() -> void:
 	await measure_frames(app, "hospital", Vector2(120, 299))
 	var hospital = app.scene_router.current_world()
 	check_atmosphere("hospital", hospital.layout)
+	check_furniture(hospital.layout.floor_plan)
+	check_furniture_edges()
 	app.hero.position = hospital.layout.exits.hospital_0_2.position
 	await capture("stairs")
 	hospital.interact()
@@ -107,6 +109,7 @@ func run() -> void:
 	interior = app.scene_router.current_world()
 	var plan: Dictionary = interior.layout.floor_plan
 	check_atmosphere("house", interior.layout)
+	check_furniture(plan)
 	var apartment: Dictionary = plan.units.apt_01
 	app.hero.position = plan.rooms[apartment.rooms[1]].rect.get_center()
 	await capture("apartment")
@@ -152,6 +155,38 @@ func check_atmosphere(kind: String, layout: Dictionary) -> void:
 			bounded = bounded and area.encloses(Rect2(point - Vector2(2, 2), Vector2(4, 6)))
 	check(bounded, kind + " decoration stays inside its source geometry")
 	check(layout == before, kind + " decoration does not mutate world layout")
+
+
+func check_furniture(plan: Dictionary) -> void:
+	var before: Dictionary = plan.duplicate(true)
+	var bounded := true
+	var deterministic := true
+	var detailed := true
+	for item in plan.furniture:
+		var footprint: Rect2 = item.rect
+		var layers := WorldArt.furniture_layers(str(item.kind), footprint, plan.kind == "hospital")
+		deterministic = deterministic and layers == WorldArt.furniture_layers(str(item.kind), footprint, plan.kind == "hospital")
+		detailed = detailed and layers.size() >= 4
+		for layer in layers:
+			var shape: Rect2 = layer.rect
+			bounded = bounded and shape.has_area() and footprint.grow(0.001).encloses(shape)
+	check(not plan.furniture.is_empty(), str(plan.kind) + " real plan has physical furniture")
+	check(bounded, str(plan.kind) + " furniture decoration stays within its collider")
+	check(deterministic, str(plan.kind) + " furniture paint is deterministic")
+	check(detailed, str(plan.kind) + " real furniture receives detailed layers")
+	check(plan == before, str(plan.kind) + " furniture art never mutates plan")
+
+
+func check_furniture_edges() -> void:
+	var small := Rect2(20, 30, 1, 2)
+	var tiny := WorldArt.furniture_layers("ward", small, true)
+	check(tiny.size() == 1 and tiny[0].rect == small, "tiny furniture keeps only its bounded silhouette")
+	check(WorldArt.furniture_layers("ward", Rect2(0, 0, -1, 5), true).is_empty(), "invalid furniture extent produces no drawing")
+	var box := Rect2(50, 60, 32, 20)
+	var bed := WorldArt.furniture_layers("ward", box, true)
+	var bath := WorldArt.furniture_layers("bath", box, true)
+	check(bed != bath, "hospital bed and bath have distinct top-down shapes")
+	check(WorldArt.furniture_layers("bedroom", box, false) != bed, "home bedroom and hospital ward have distinct palettes")
 
 
 func check_full_hd_interface(app) -> void:
