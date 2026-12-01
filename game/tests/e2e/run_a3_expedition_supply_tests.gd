@@ -159,5 +159,58 @@ func run() -> void:
 	var old_quote := q.duplicate(true)
 	old_quote.quote_version = 1
 	reject(Quote.revalidate(old_quote, live, p, items, rows), "INVALID_PRIOR_QUOTE", "legacy candidate quote cannot be silently reused")
+	joint_cases(c, p, items, rows)
 	print("A3 EXPEDITION SUPPLY TESTS: %d checks, %d failures" % [checks, failures])
 	quit(0 if failures == 0 else 1)
+
+func joint_cases(c: Dictionary, p: Dictionary, items: Array, rows: Array) -> void:
+	var first := c.duplicate(true)
+	var second := c.duplicate(true)
+	second.action_id = "qa-2"
+	second.expedition_proposal_id = "proposal-2"
+	second.resident_ids = ["r3", "r4"]
+	var q1 := Quote.quote(first, p, items, rows)
+	var q2 := Quote.quote(second, p, items, rows)
+	check(q1.ok and q2.ok, "individually valid competing quotes")
+	var e1 := {"prior": q1, "context": first, "policy": p}
+	var e2 := {"prior": q2, "context": second, "policy": p}
+	reject(Quote.joint_preflight([e1, e2], items, rows), "SUPPLY_CONFLICT", "individually valid quotes overbook shared instance")
+	reject(Quote.joint_preflight([e2, e1], items, rows), "SUPPLY_CONFLICT", "conflict survives reverse ordering")
+	reject(Quote.joint_preflight([e1, e1], items, rows), "DUPLICATE_REQUEST", "same request cannot appear twice")
+	var overlap := second.duplicate(true)
+	overlap.resident_ids = ["r2", "r3"]
+	var overlap_entry := {"prior": Quote.quote(overlap, p, items, rows), "context": overlap, "policy": p}
+	reject(Quote.joint_preflight([e1, overlap_entry], items, rows), "PARTICIPANT_CONFLICT", "one resident cannot join two proposals")
+	var mixed := second.duplicate(true)
+	mixed.save_id = "different-save"
+	var mixed_entry := {"prior": Quote.quote(mixed, p, items, rows), "context": mixed, "policy": p}
+	reject(Quote.joint_preflight([e1, mixed_entry], items, rows), "MIXED_SNAPSHOT", "mixed save identity")
+	mixed = second.duplicate(true)
+	mixed.revisions.world += 1
+	mixed_entry = {"prior": Quote.quote(mixed, p, items, rows), "context": mixed, "policy": p}
+	reject(Quote.joint_preflight([e1, mixed_entry], items, rows), "MIXED_SNAPSHOT", "mixed revision snapshot")
+	var duplicate_proposal := second.duplicate(true)
+	duplicate_proposal.expedition_proposal_id = first.expedition_proposal_id
+	var duplicate_entry := {"prior": Quote.quote(duplicate_proposal, p, items, rows), "context": duplicate_proposal, "policy": p}
+	reject(Quote.joint_preflight([e1, duplicate_entry], items, rows), "DUPLICATE_REQUEST", "proposal ID cannot be repeated")
+	var stock := [{"instance_id": "shared", "type_id": "crop.potato", "container_id": "player", "quantity": 5}]
+	var reserved := [{"instance_id": "shared", "resident_id": "r5", "quantity": 1}]
+	var small_policy := {"version": p.version, "per_resident": {"crop.potato": 1}, "source_containers": ["player"]}
+	var small1 := {"prior": Quote.quote(first, small_policy, stock, reserved), "context": first, "policy": small_policy}
+	var small2 := {"prior": Quote.quote(second, small_policy, stock, reserved), "context": second, "policy": small_policy}
+	var before := [small1.duplicate(true), small2.duplicate(true), stock.duplicate(true), reserved.duplicate(true)]
+	var joint := Quote.joint_preflight([small1, small2], stock, reserved)
+	check(joint == {"ok": true, "code": "JOINT_SUPPLY_CURRENT", "allocated_totals": [{"instance_id": "shared", "quantity": 4}], "requires_atomic_dispatch_preflight": true}, "exact free boundary permits shared stack")
+	check(joint == Quote.joint_preflight([small2, small1], stock, reserved), "successful totals independent of order")
+	check([small1, small2, stock, reserved] == before, "joint preflight nonmutating")
+	var short_stock := stock.duplicate(true)
+	short_stock[0].quantity = 4
+	reject(Quote.joint_preflight([small1, small2], short_stock, reserved), "SUPPLY_CONFLICT", "one unit short despite both quotes current")
+	var changed := small2.duplicate(true)
+	changed.context.revisions["inventory:player"] += 1
+	reject(Quote.joint_preflight([small1, changed], stock, reserved), "STALE_SUPPLY_QUOTE", "stale member rejects whole batch")
+	reject(Quote.joint_preflight([], stock, reserved), "INVALID_BATCH", "empty batch")
+	reject(Quote.joint_preflight([small1, {}], stock, reserved), "INVALID_BATCH", "malformed member")
+	var invalid_rows := reserved.duplicate(true)
+	invalid_rows[0].quantity = 6
+	reject(Quote.joint_preflight([small1, small2], stock, invalid_rows), "RESERVATION_OVERFLOW", "invalid authoritative reservation rejects batch")
